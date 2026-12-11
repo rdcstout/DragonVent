@@ -2,7 +2,12 @@
 #include "dv_button.h"
 #include "dc_evlog.h"
 #include "dc_bambu.h"
+#include "dv_bambu_state.h"
 #include "dc_moonraker.h"
+#include "dc_breath_link.h"
+#include "dv_peer.h"
+#include "dc_peer.h"
+#include "esp_mac.h"
 #include "dc_source.h"
 #include "dv_motor.h"
 #include "dv_policy.h"
@@ -82,9 +87,18 @@ static void update_rgb_from_state(void)
     case DC_SRC_BAMBU: {
         dc_bambu_status_t st = {0};
         dc_bambu_get_status(&st);
-        status = st.error ? DV_PS_ERROR
-               : st.printing ? DV_PS_PRINTING
-               : st.connected ? DV_PS_IDLE : DV_PS_NONE;   // Bambu exposes a coarse status
+        switch (dv_bambu_live_phase(&st)) {
+        case DC_BAMBU_PRINT_IDLE:        status = DV_PS_IDLE; break;
+        case DC_BAMBU_PRINT_DOWNLOADING:
+        case DC_BAMBU_PRINT_PREPARING:   status = DV_PS_PREPARING; break;
+        case DC_BAMBU_PRINT_PRINTING:    status = DV_PS_PRINTING; break;
+        case DC_BAMBU_PRINT_PAUSED:      status = DV_PS_PAUSED; break;
+        case DC_BAMBU_PRINT_COMPLETE:    status = DV_PS_COMPLETE; break;
+        case DC_BAMBU_PRINT_ERROR:       status = DV_PS_ERROR; break;
+        default:
+            status = DV_PS_NONE;
+            break;
+        }
         bed = st.bed_temp;
         break;
     }
@@ -181,6 +195,22 @@ void app_main(void)
     ESP_ERROR_CHECK(dc_wifi_start());
     select_migrated_source();   // device-specific: adopt a stock-bound Bambu printer
     ESP_ERROR_CHECK(start_control_source());
+    // ESP-NOW peer transport: init so dc_breath_link can ingest the Breath's heater
+    // pushes. Non-fatal — the HTTP fallback still works without it.
+    {
+        uint8_t mac[6] = {0};
+        esp_read_mac(mac, ESP_MAC_WIFI_STA);
+        char self_id[20];
+        snprintf(self_id, sizeof(self_id), "dragonvent-%02x%02x", mac[4], mac[5]);
+        esp_err_t pe = dc_peer_start(self_id);
+        if (pe != ESP_OK) ESP_LOGW(TAG, "dc_peer_start: %s (continuing)", esp_err_to_name(pe));
+    }
+    esp_err_t bl_err = dc_breath_link_start();   // advisory DragonBreath info source; non-fatal
+    if (bl_err != ESP_OK)
+        ESP_LOGW(TAG, "dc_breath_link_start failed: %s (continuing)", esp_err_to_name(bl_err));
+    esp_err_t pv_err = dv_peer_start();          // broadcast announce + vent status; non-fatal
+    if (pv_err != ESP_OK)
+        ESP_LOGW(TAG, "dv_peer_start failed: %s (continuing)", esp_err_to_name(pv_err));
     ESP_ERROR_CHECK(dv_policy_start());
     ESP_ERROR_CHECK(dv_portal_start());
     ESP_ERROR_CHECK(dv_status_led_start());
